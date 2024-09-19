@@ -1,30 +1,25 @@
 import logging
-from typing import List, Literal, Optional
+from typing import Dict, List, Literal, Optional
 
-import sqlparse
 from cachetools import TTLCache
 from langfuse.decorators import observe
 from pydantic import AliasChoices, BaseModel, Field
 
 from src.core.pipeline import BasicPipeline
-from src.utils import async_timer, trace_metadata
+from src.utils import async_timer, remove_sql_summary_duplicates, trace_metadata
+from src.web.v1.services.ask_details import SQLBreakdown
 
 logger = logging.getLogger("wren-ai-service")
 
 
-class SQLExplanation(BaseModel):
+class AskHistory(BaseModel):
     sql: str
     summary: str
-    cte_name: str
+    steps: List[SQLBreakdown]
 
 
 # POST /v1/asks
 class AskRequest(BaseModel):
-    class AskResponseDetails(BaseModel):
-        sql: str
-        summary: str
-        steps: List[SQLExplanation]
-
     _query_id: str | None = None
     query: str
     # for identifying which collection to access from vectordb
@@ -34,7 +29,7 @@ class AskRequest(BaseModel):
     mdl_hash: Optional[str] = Field(validation_alias=AliasChoices("mdl_hash", "id"))
     thread_id: Optional[str] = None
     user_id: Optional[str] = None
-    history: Optional[AskResponseDetails] = None
+    history: Optional[AskHistory] = None
 
     @property
     def query_id(self) -> str:
@@ -68,23 +63,25 @@ class StopAskResponse(BaseModel):
 
 
 # GET /v1/asks/{query_id}/result
+class AskResult(BaseModel):
+    sql: str
+    summary: str
+    type: Literal["llm", "view"] = "llm"
+    viewId: Optional[str] = None
+
+
+class AskError(BaseModel):
+    code: Literal[
+        "MISLEADING_QUERY", "NO_RELEVANT_DATA", "NO_RELEVANT_SQL", "OTHERS"
+    ]  # MISLEADING_QUERY is not in use now, we may add it back in the future when we implement the clarification pipeline
+    message: str
+
+
 class AskResultRequest(BaseModel):
     query_id: str
 
 
 class AskResultResponse(BaseModel):
-    class AskResult(BaseModel):
-        sql: str
-        summary: str
-        type: Literal["llm", "view"] = "llm"
-        viewId: Optional[str] = None
-
-    class AskError(BaseModel):
-        code: Literal[
-            "MISLEADING_QUERY", "NO_RELEVANT_DATA", "NO_RELEVANT_SQL", "OTHERS"
-        ]  # MISLEADING_QUERY is not in use now, we may add it back in the future when we implement the clarification pipeline
-        message: str
-
     status: Literal[
         "understanding", "searching", "generating", "finished", "failed", "stopped"
     ]
@@ -95,12 +92,14 @@ class AskResultResponse(BaseModel):
 class AskService:
     def __init__(
         self,
-        pipelines: dict[str, BasicPipeline],
+        pipelines: Dict[str, BasicPipeline],
         maxsize: int = 1_000_000,
         ttl: int = 120,
     ):
         self._pipelines = pipelines
-        self._ask_results = TTLCache(maxsize=maxsize, ttl=ttl)
+        self._ask_results: Dict[str, AskResultResponse] = TTLCache(
+            maxsize=maxsize, ttl=ttl
+        )
 
     def _is_stopped(self, query_id: str):
         if (
@@ -121,6 +120,7 @@ class AskService:
     async def ask(
         self,
         ask_request: AskRequest,
+        **kwargs,
     ):
         results = {
             "ask_result": {},
@@ -162,7 +162,7 @@ class AskService:
                     )
                     self._ask_results[query_id] = AskResultResponse(
                         status="failed",
-                        error=AskResultResponse.AskError(
+                        error=AskError(
                             code="NO_RELEVANT_DATA",
                             message="No relevant data",
                         ),
@@ -185,13 +185,9 @@ class AskService:
                     "formatted_output", {}
                 ).get("documents", [])[:1]
 
-                logger.debug(
-                    f"historical_question_result: {historical_question_result}"
-                )
-
                 if ask_request.history:
                     text_to_sql_generation_results = await self._pipelines[
-                        "followup_generation"
+                        "followup_sql_generation"
                     ].run(
                         query=ask_request.query,
                         contexts=documents,
@@ -200,7 +196,7 @@ class AskService:
                     )
                 else:
                     text_to_sql_generation_results = await self._pipelines[
-                        "generation"
+                        "sql_generation"
                     ].run(
                         query=ask_request.query,
                         contexts=documents,
@@ -209,19 +205,10 @@ class AskService:
                     )
 
                 valid_generation_results = []
-                if text_to_sql_generation_results["post_process"][
+                if sql_valid_results := text_to_sql_generation_results["post_process"][
                     "valid_generation_results"
                 ]:
-                    valid_generation_results += text_to_sql_generation_results[
-                        "post_process"
-                    ]["valid_generation_results"]
-
-                logger.debug("Documents:")
-                for document in documents:
-                    logger.debug(f"content: {document}")
-
-                logger.debug("Before sql correction:")
-                logger.debug(f"valid_generation_results: {valid_generation_results}")
+                    valid_generation_results += sql_valid_results
 
                 if failed_dry_run_results := self._get_failed_dry_run_results(
                     text_to_sql_generation_results["post_process"][
@@ -239,24 +226,6 @@ class AskService:
                         "valid_generation_results"
                     ]
 
-                    logger.debug(
-                        f'sql_correction_results: {sql_correction_results["post_process"]}'
-                    )
-
-                    for failed_dry_run_result in failed_dry_run_results:
-                        logger.debug(
-                            f"{sqlparse.format(
-                                failed_dry_run_result['sql'],
-                                reindent=True,
-                                keyword_case='upper')
-                            }"
-                        )
-                        logger.debug(failed_dry_run_result["error"])
-                        logger.debug("\n\n")
-
-                logger.debug("After sql correction:")
-                logger.debug(f"valid_generation_results: {valid_generation_results}")
-
                 valid_sql_summary_results = []
                 if valid_generation_results:
                     sql_summary_results = await self._pipelines["sql_summary"].run(
@@ -267,7 +236,7 @@ class AskService:
                         "sql_summary_results"
                     ]
                     # remove duplicates of valid_sql_summary_results, which consists of a sql and a summary
-                    valid_sql_summary_results = remove_duplicates(
+                    valid_sql_summary_results = remove_sql_summary_duplicates(
                         valid_sql_summary_results
                     )
 
@@ -277,7 +246,7 @@ class AskService:
                     )
                     self._ask_results[query_id] = AskResultResponse(
                         status="failed",
-                        error=AskResultResponse.AskError(
+                        error=AskError(
                             code="NO_RELEVANT_SQL",
                             message="No relevant SQL",
                         ),
@@ -286,7 +255,7 @@ class AskService:
                     return results
 
                 api_results = [
-                    AskResultResponse.AskResult(
+                    AskResult(
                         **{
                             "sql": result.get("statement"),
                             "summary": result.get("summary"),
@@ -295,10 +264,7 @@ class AskService:
                         }
                     )
                     for result in historical_question_result
-                ] + [
-                    AskResultResponse.AskResult(**result)
-                    for result in valid_sql_summary_results
-                ]
+                ] + [AskResult(**result) for result in valid_sql_summary_results]
 
                 # only return top 3 results, thus remove the rest
                 if len(api_results) > 3:
@@ -316,7 +282,7 @@ class AskService:
 
             self._ask_results[ask_request.query_id] = AskResultResponse(
                 status="failed",
-                error=AskResultResponse.AskError(
+                error=AskError(
                     code="OTHERS",
                     message=str(e),
                 ),
@@ -344,34 +310,10 @@ class AskService:
             )
             return AskResultResponse(
                 status="failed",
-                error=AskResultResponse.AskError(
+                error=AskError(
                     code="OTHERS",
                     message=f"{ask_result_request.query_id} is not found",
                 ),
             )
 
         return result
-
-
-def remove_duplicates(dicts):
-    """
-    Removes duplicates from a list of dictionaries based on 'sql' and 'summary' fields.
-
-    Args:
-    dicts (list of dict): The list of dictionaries to be deduplicated.
-
-    Returns:
-    list of dict: A list of dictionaries after removing duplicates.
-    """
-    # Convert each dictionary to a tuple of (sql, summary) to make them hashable
-    seen = set()
-    unique_dicts = []
-    for d in dicts:
-        identifier = (
-            d["sql"],
-            d["summary"],
-        )  # This assumes 'sql' and 'summary' always exist
-        if identifier not in seen:
-            seen.add(identifier)
-            unique_dicts.append(d)
-    return unique_dicts
